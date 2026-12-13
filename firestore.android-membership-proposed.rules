@@ -1,0 +1,310 @@
+// REVIEW ONLY. This is a cutover candidate; do not deploy before Android and data migration.
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function workspacePath() {
+      return /databases/$(database)/documents/workspaces/nexora_main;
+    }
+
+    function membershipPath(uid) {
+      return /databases/$(database)/documents/admin_memberships/$(uid);
+    }
+
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function workspaceActive() {
+      return exists(workspacePath())
+        && get(workspacePath()).data.workspaceId == 'nexora_main'
+        && get(workspacePath()).data.status == 'active'
+        && get(workspacePath()).data.createdAt is timestamp
+        && get(workspacePath()).data.updatedAt is timestamp;
+    }
+
+    function supportedRole(role) {
+      return role in [
+        'super_admin',
+        'hr_admin',
+        'attendance_admin',
+        'department_manager'
+      ];
+    }
+
+    function activeAdmin() {
+      return signedIn()
+        && exists(membershipPath(request.auth.uid))
+        && get(membershipPath(request.auth.uid)).data.uid == request.auth.uid
+        && get(membershipPath(request.auth.uid)).data.workspaceId == 'nexora_main'
+        && get(membershipPath(request.auth.uid)).data.status == 'active'
+        && get(membershipPath(request.auth.uid)).data.createdAt is timestamp
+        && get(membershipPath(request.auth.uid)).data.updatedAt is timestamp
+        && supportedRole(get(membershipPath(request.auth.uid)).data.role)
+        && workspaceActive();
+    }
+
+    function hasRole(roles) {
+      return activeAdmin()
+        && get(membershipPath(request.auth.uid)).data.role in roles;
+    }
+
+    function activeEmployee() {
+      return signedIn()
+        && exists(userPath(request.auth.uid))
+        && get(userPath(request.auth.uid)).data.uid == request.auth.uid
+        && get(userPath(request.auth.uid)).data.role == 'employee'
+        && get(userPath(request.auth.uid)).data.isActive == true
+        && get(userPath(request.auth.uid)).data.workspaceId == 'nexora_main'
+        && workspaceActive();
+    }
+
+    function inMainWorkspace(data) {
+      return data.workspaceId == 'nexora_main' && workspaceActive();
+    }
+
+    function departmentIsActive(departmentId) {
+      let path = /databases/$(database)/documents/departments/$(departmentId);
+      return departmentId is string
+        && departmentId.size() > 0
+        && exists(path)
+        && get(path).data.workspaceId == 'nexora_main'
+        && get(path).data.status == 'active';
+    }
+
+    function managerHasDepartment(departmentId) {
+      return hasRole(['department_manager'])
+        && departmentIsActive(departmentId)
+        && get(membershipPath(request.auth.uid)).data.departmentIds is list
+        && get(membershipPath(request.auth.uid)).data.departmentIds.size() > 0
+        && get(membershipPath(request.auth.uid)).data.departmentIds.hasAny([departmentId]);
+    }
+
+    function employeeOwns(data) {
+      return activeEmployee() && data.uid == request.auth.uid;
+    }
+
+    function employeeCreate(data) {
+      return activeEmployee()
+        && data.workspaceId == 'nexora_main'
+        && data.uid == request.auth.uid;
+    }
+
+    function employeeRecord(data) {
+      return inMainWorkspace(data) && data.role == 'employee';
+    }
+
+    function pendingLeaveCreate(data, leaveId) {
+      return employeeCreate(data)
+        && data.createdAt is timestamp
+        && data.createdAt == request.time
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time
+        && data.keys().hasOnly([
+          'workspaceId', 'createdAt', 'updatedAt', 'leaveId', 'uid',
+          'employeeName', 'employeeId', 'departmentId', 'leaveType',
+          'startDate', 'endDate', 'durationDays', 'reason',
+          'supportingDocumentRef', 'supportingDocumentUrl', 'status',
+          'appliedAt', 'appliedTimestamp', 'approverId', 'approverName',
+          'decisionComments', 'decisionTimestamp', 'cancellationRequested'
+        ])
+        && data.leaveId == leaveId
+        && data.employeeId == get(userPath(request.auth.uid)).data.employeeId
+        && data.employeeName == get(userPath(request.auth.uid)).data.name
+        && data.departmentId == get(userPath(request.auth.uid)).data.departmentId
+        && departmentIsActive(data.departmentId)
+        && data.durationDays is int
+        && data.durationDays > 0
+        && data.durationDays <= 366
+        && data.status == 'Pending'
+        && data.approverId == ''
+        && data.approverName == ''
+        && data.decisionComments == ''
+        && data.decisionTimestamp == 0
+        && data.cancellationRequested == false;
+    }
+
+    match /workspaces/{workspaceId} {
+      allow get: if signedIn() && workspaceId == 'nexora_main';
+      allow list, create, update, delete: if false;
+    }
+
+    match /admin_memberships/{uid} {
+      allow get: if signedIn()
+        && uid == request.auth.uid
+        && resource.data.uid == request.auth.uid;
+      allow list: if hasRole(['super_admin'])
+        && resource.data.workspaceId == 'nexora_main';
+      allow create, update, delete: if false;
+    }
+
+    match /users/{uid} {
+      // Raw user documents, including biometric data, are self-only.
+      allow get: if signedIn()
+        && uid == request.auth.uid
+        && resource.data.uid == request.auth.uid
+        && inMainWorkspace(resource.data);
+      allow list: if false;
+      allow create: if signedIn()
+        && uid == request.auth.uid
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.role == 'employee'
+        && request.resource.data.isActive == true
+        && request.resource.data.isFaceApproved == false
+        && request.resource.data.workspaceId == 'nexora_main'
+        && workspaceActive();
+      allow update: if (
+          uid == request.auth.uid
+          && employeeOwns(resource.data)
+          && request.resource.data.uid == resource.data.uid
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.isActive == resource.data.isActive
+          && request.resource.data.workspaceId == resource.data.workspaceId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'name', 'phone', 'email', 'department', 'profileImageUrl',
+            'isFaceRegistered', 'faceImageUrl', 'faceFeatureVector',
+            'faceRegisteredAt', 'updatedAt'
+          ])
+        ) || (
+          hasRole(['super_admin', 'hr_admin'])
+          && employeeRecord(resource.data)
+          && request.resource.data.uid == resource.data.uid
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.isActive == resource.data.isActive
+          && request.resource.data.workspaceId == resource.data.workspaceId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'name', 'email', 'phone', 'department', 'departmentId',
+            'joiningDate', 'profileImageUrl', 'assignedWorkplaceIds', 'updatedAt'
+          ])
+          && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['departmentId'])
+            || departmentIsActive(request.resource.data.departmentId))
+        );
+      allow delete: if false;
+    }
+
+    match /attendance/{attendanceId} {
+      allow get, list: if (inMainWorkspace(resource.data)
+          && hasRole(['super_admin', 'hr_admin', 'attendance_admin']))
+        || (inMainWorkspace(resource.data)
+          && managerHasDepartment(resource.data.departmentId))
+        || (inMainWorkspace(resource.data) && employeeOwns(resource.data));
+      allow create: if employeeCreate(request.resource.data)
+        && request.resource.data.date is string;
+      allow update: if employeeOwns(resource.data)
+        && request.resource.data.workspaceId == resource.data.workspaceId
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'checkOutTime', 'checkOutTimestamp', 'totalWorkingHours',
+          'overtimeHours', 'status', 'isLate', 'isEarlyDeparture'
+        ]);
+      allow delete: if false;
+    }
+
+    match /leaves/{leaveId} {
+      allow get, list: if (inMainWorkspace(resource.data)
+          && hasRole(['super_admin', 'hr_admin']))
+        || (inMainWorkspace(resource.data)
+          && managerHasDepartment(resource.data.departmentId))
+        || (inMainWorkspace(resource.data) && employeeOwns(resource.data));
+      allow create: if pendingLeaveCreate(request.resource.data, leaveId);
+      allow update: if employeeOwns(resource.data)
+        && resource.data.status == 'Pending'
+        && request.resource.data.status == 'Cancelled'
+        && request.resource.data.workspaceId == resource.data.workspaceId
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'cancellationRequested', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /leave_balances/{uid} {
+      allow get: if (signedIn()
+          && uid == request.auth.uid
+          && employeeOwns(resource.data)
+          && inMainWorkspace(resource.data))
+        || (uid == resource.data.uid
+          && hasRole(['super_admin', 'hr_admin'])
+          && inMainWorkspace(resource.data));
+      allow list: if hasRole(['super_admin', 'hr_admin'])
+        && inMainWorkspace(resource.data);
+      allow create, update, delete: if false;
+    }
+
+    match /field_work/{fieldWorkId} {
+      allow get, list: if (inMainWorkspace(resource.data)
+          && hasRole(['super_admin', 'attendance_admin']))
+        || (inMainWorkspace(resource.data)
+          && managerHasDepartment(resource.data.departmentId))
+        || (inMainWorkspace(resource.data) && employeeOwns(resource.data));
+      allow create: if employeeCreate(request.resource.data)
+        && request.resource.data.status == 'Active';
+      allow update: if employeeOwns(resource.data)
+        && resource.data.status == 'Active'
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.workspaceId == resource.data.workspaceId
+        && request.resource.data.status in ['Active', 'Completed']
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'endTime', 'endTimestamp', 'endLatitude',
+          'endLongitude', 'duration', 'route', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /field_work_assignments/{assignmentId} {
+      allow get, list: if (inMainWorkspace(resource.data)
+          && hasRole(['super_admin', 'attendance_admin']))
+        || (inMainWorkspace(resource.data)
+          && managerHasDepartment(resource.data.departmentId))
+        || (inMainWorkspace(resource.data)
+          && signedIn()
+          && resource.data.assignedToUid == request.auth.uid);
+      allow create, update: if hasRole(['super_admin'])
+        && inMainWorkspace(request.resource.data);
+      allow delete: if hasRole(['super_admin'])
+        && inMainWorkspace(resource.data);
+    }
+
+    match /departments/{departmentId} {
+      allow get, list: if (inMainWorkspace(resource.data)
+          && hasRole(['super_admin', 'hr_admin', 'attendance_admin']))
+        || (inMainWorkspace(resource.data) && managerHasDepartment(departmentId));
+      allow create, update: if hasRole(['super_admin', 'hr_admin'])
+        && inMainWorkspace(request.resource.data);
+      allow delete: if hasRole(['super_admin', 'hr_admin'])
+        && inMainWorkspace(resource.data);
+    }
+
+    match /workplaces/{workplaceId} {
+      allow get, list: if inMainWorkspace(resource.data)
+        && hasRole(['super_admin', 'attendance_admin']);
+      allow create, update: if hasRole(['super_admin'])
+        && inMainWorkspace(request.resource.data);
+      allow delete: if hasRole(['super_admin'])
+        && inMainWorkspace(resource.data);
+    }
+
+    match /settings/{settingId} {
+      allow get: if (activeEmployee()
+          && settingId in ['shift_config', 'office_location']
+          && inMainWorkspace(resource.data))
+        || (hasRole(['super_admin']) && inMainWorkspace(resource.data));
+      allow list: if hasRole(['super_admin']) && inMainWorkspace(resource.data);
+      allow create, update: if hasRole(['super_admin'])
+        && inMainWorkspace(request.resource.data);
+      allow delete: if hasRole(['super_admin']) && inMainWorkspace(resource.data);
+    }
+
+    match /audit_logs/{auditId} {
+      allow get, list: if hasRole(['super_admin']) && inMainWorkspace(resource.data);
+      allow create, update, delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
