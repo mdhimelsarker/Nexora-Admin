@@ -47,11 +47,11 @@ test('employee directory enforces roles, department scope, pagination, and proje
   await setDoc(`departments/${department1}`, { workspaceId, status: 'active' })
   await setDoc(`departments/${department2}`, { workspaceId, status: 'active' })
 
-  const employee = (name, departmentId, extra = {}) => ({
-    uid: uid(name),
-    employeeId: `ID-${name}`,
+  const employee = (id, name, departmentId, extra = {}) => ({
+    uid: uid(id),
+    employeeId: `ID-${id}`,
     name,
-    email: `${name}@example.test`,
+    email: `${id}@example.test`,
     phone: '5550100',
     departmentId,
     joiningDate: '2024-01-01',
@@ -62,11 +62,11 @@ test('employee directory enforces roles, department scope, pagination, and proje
     faceImageUrl: 'private-face-image',
     ...extra,
   })
-  await setDoc(`users/${uid('employee-a')}`, employee('Employee A', department1))
-  await setDoc(`users/${uid('employee-b')}`, employee('Employee B', department1))
-  await setDoc(`users/${uid('employee-c')}`, employee('Employee C', department2))
-  await setDoc(`users/${uid('foreign')}`, employee('Foreign', department1, { workspaceId: 'other' }))
-  await setDoc(`users/${uid('legacy-admin')}`, employee('Legacy Admin', department1, { role: 'admin' }))
+  await setDoc(`users/${uid('employee-a')}`, employee('employee-a', 'Employee A', department1))
+  await setDoc(`users/${uid('employee-b')}`, employee('employee-b', 'Employee B', department1))
+  await setDoc(`users/${uid('employee-c')}`, employee('employee-c', 'Employee C', department2))
+  await setDoc(`users/${uid('foreign')}`, employee('foreign', 'Foreign', department1, { workspaceId: 'other' }))
+  await setDoc(`users/${uid('legacy-admin')}`, employee('legacy-admin', 'Legacy Admin', department1, { role: 'admin' }))
 
   try {
     const superPage = await listEmployeeDirectory(db, uid('super'), { pageSize: 1 })

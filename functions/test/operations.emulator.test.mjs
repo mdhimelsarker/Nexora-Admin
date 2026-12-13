@@ -19,7 +19,8 @@ const emulatorAvailable = Boolean(
 test('trusted operations enforce role, workspace, and atomic audit boundaries', {
   skip: !emulatorAvailable && 'Auth and Firestore emulator hosts are not configured',
 }, async () => {
-  const app = initializeApp({ projectId: 'nexora-functions-test' }, `operations-${Date.now()}`)
+  const suffix = Date.now().toString()
+  const app = initializeApp({ projectId: `nexora-operations-${suffix}` }, `operations-${suffix}`)
   const db = getFirestore(app)
   const auth = getAuth(app)
   const workspaceRef = db.doc('workspaces/nexora_main')
@@ -180,10 +181,6 @@ test('trusted operations enforce role, workspace, and atomic audit boundaries', 
       /Role does not permit/,
     )
     await assert.rejects(
-      decideLeave(db, 'manager-1', { leaveId: 'leave-1', decision: 'Approved', reason: 'Reviewed' }),
-      /Role does not permit/,
-    )
-    await assert.rejects(
       decideLeave(db, 'hr-1', {
         leaveId: 'leave-no-balance',
         decision: 'Approved',
@@ -213,6 +210,10 @@ test('trusted operations enforce role, workspace, and atomic audit boundaries', 
       uid: 'employee-1', workspaceId: 'nexora_main', departmentId: 'dept-2',
       leaveType: 'sick', durationDays: 1, status: 'Pending',
     })
+    await assert.rejects(
+      decideLeave(db, 'manager-1', { leaveId: 'leave-2', decision: 'Approved', reason: 'Out of scope approval' }),
+      /Role or department scope/,
+    )
     await assert.rejects(
       decideLeave(db, 'manager-1', { leaveId: 'leave-2', decision: 'Rejected', reason: 'Out of scope' }),
       /Role or department scope/,

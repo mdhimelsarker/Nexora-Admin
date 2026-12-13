@@ -8,7 +8,12 @@ export const ADMIN_ROLES = [
 export type AdminRole = (typeof ADMIN_ROLES)[number]
 
 export const ADMIN_PERMISSIONS = [
+  'dashboard.read',
   'employees.read',
+  'attendance.read',
+  'leaves.read',
+  'leave_balances.read',
+  'field_work.read',
   'admin_memberships.read',
   'admin_memberships.provision',
   'admin_memberships.status.manage',
@@ -23,9 +28,27 @@ export type AdminPermission = (typeof ADMIN_PERMISSIONS)[number]
 
 export const ADMIN_PERMISSION_MATRIX: Readonly<Record<AdminRole, readonly AdminPermission[]>> = {
   super_admin: ADMIN_PERMISSIONS,
-  hr_admin: ['employees.read', 'leaves.review'],
-  attendance_admin: ['attendance.correct'],
-  department_manager: ['employees.read', 'leaves.review_assigned_department'],
+  hr_admin: [
+    'dashboard.read',
+    'employees.read',
+    'attendance.read',
+    'leaves.read',
+    'leave_balances.read',
+    'leaves.review',
+  ],
+  attendance_admin: [
+    'dashboard.read',
+    'attendance.read',
+    'attendance.correct',
+    'field_work.read',
+  ],
+  department_manager: [
+    'dashboard.read',
+    'employees.read',
+    'attendance.read',
+    'leaves.read',
+    'leaves.review_assigned_department',
+  ],
 }
 
 export function isAdminRole(value: unknown): value is AdminRole {

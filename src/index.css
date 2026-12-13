@@ -209,7 +209,9 @@ a { color: inherit; text-decoration: none; }
 .pagination { display: flex; align-items: center; gap: 4px; }
 .page-number { width: 27px; height: 27px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: #697487; font-size: 10px; }
 .page-number.current { color: #216dc0; border-color: #cfe2fa; background: #edf5ff; font-weight: 700; }
-.page-number:hover:not(.current) { background: #f1f4f8; }
+.page-number:hover:not(.current):not(:disabled) { background: #f1f4f8; }
+.page-number:disabled { opacity: .4; cursor: not-allowed; }
+.spin { animation: spin .7s linear infinite; }
 .empty-state { padding: 34px 16px; color: #8c96a6; text-align: center; font-size: 11px; }
 .admin-management-notice { display: flex; align-items: flex-start; gap: 11px; margin-bottom: 16px; padding: 14px 16px; border: 1px solid #f3dfb2; border-radius: 9px; color: #805c16; background: #fff9e9; font-size: 10px; line-height: 1.6; }
 .admin-management-notice > svg { flex: 0 0 auto; margin-top: 1px; }

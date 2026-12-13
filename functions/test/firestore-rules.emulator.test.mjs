@@ -18,6 +18,7 @@ import {
   query,
   setDoc,
   serverTimestamp,
+  Timestamp as ClientTimestamp,
   updateDoc,
   where,
 } from 'firebase/firestore'
@@ -287,10 +288,15 @@ test('proposed Rules enforce employee, Admin, workspace, settings, and audit bou
     })
 
     await t.test('settings reads and Admin membership protections are enforced', async () => {
+      const clientDate = ClientTimestamp.now()
       const { db: employeeDb } = await client(employee1)
       assert.equal((await getDoc(doc(employeeDb, 'settings', 'shift_config'))).exists(), true)
       await expectDenied(() => getDoc(doc(employeeDb, 'settings', 'private_setting')))
-      await expectDenied(() => setDoc(doc(employeeDb, 'admin_memberships', employee1), membership(employee1, 'super_admin')))
+      await expectDenied(() => setDoc(doc(employeeDb, 'admin_memberships', employee1), {
+        ...membership(employee1, 'super_admin'),
+        createdAt: clientDate,
+        updatedAt: clientDate,
+      }))
 
       const { db: hrDb } = await client(hrAdmin)
       assert.equal((await getDoc(doc(hrDb, 'admin_memberships', hrAdmin))).exists(), true)
@@ -300,8 +306,8 @@ test('proposed Rules enforce employee, Admin, workspace, settings, and audit bou
         workspaceId: 'another_workspace',
         name: 'Not allowed',
         status: 'active',
-        createdAt: date,
-        updatedAt: date,
+        createdAt: clientDate,
+        updatedAt: clientDate,
       }))
       await expectDenied(() => updateDoc(doc(hrDb, 'workspaces', 'nexora_main'), { name: 'Tampered' }))
       await expectDenied(() => deleteDoc(doc(hrDb, 'workspaces', 'nexora_main')))

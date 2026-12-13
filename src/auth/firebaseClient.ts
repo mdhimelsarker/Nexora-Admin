@@ -1,17 +1,22 @@
 import { getApp, getApps, initializeApp, type FirebaseOptions } from 'firebase/app'
+import { initializeAppCheck, ReCaptchaV3Provider } from 'firebase/app-check'
 import { connectAuthEmulator, getAuth, type Auth } from 'firebase/auth'
 import { connectFirestoreEmulator, getFirestore, type Firestore } from 'firebase/firestore'
+import { connectFunctionsEmulator, getFunctions, type Functions } from 'firebase/functions'
 
 const EXPECTED_FIREBASE_PROJECT_ID = 'attendflow-himel'
 
 export interface FirebaseServices {
   auth: Auth
   firestore: Firestore
+  functions: Functions
 }
 
 let services: FirebaseServices | undefined
 let authEmulatorConnected = false
 let firestoreEmulatorConnected = false
+let functionsEmulatorConnected = false
+let appCheckInitialized = false
 
 function requiredConfig(): FirebaseOptions {
   const storageBucket = import.meta.env.VITE_FIREBASE_STORAGE_BUCKET?.trim()
@@ -50,6 +55,23 @@ export function getFirebaseServices(): FirebaseServices {
     : initializeApp(requiredConfig(), 'nexora-admin')
   const auth = getAuth(app)
   const firestore = getFirestore(app)
+  const functions = getFunctions(app)
+
+  const appCheckSiteKey = import.meta.env.VITE_FIREBASE_APPCHECK_SITE_KEY?.trim()
+  if (appCheckSiteKey && !appCheckInitialized) {
+    if (import.meta.env.DEV) {
+      const debugToken = import.meta.env.VITE_FIREBASE_APPCHECK_DEBUG_TOKEN?.trim()
+      if (debugToken) {
+        (self as unknown as { FIREBASE_APPCHECK_DEBUG_TOKEN?: boolean | string }).FIREBASE_APPCHECK_DEBUG_TOKEN =
+          debugToken === 'true' ? true : debugToken
+      }
+    }
+    initializeAppCheck(app, {
+      provider: new ReCaptchaV3Provider(appCheckSiteKey),
+      isTokenAutoRefreshEnabled: true,
+    })
+    appCheckInitialized = true
+  }
 
   const authEmulator = import.meta.env.VITE_FIREBASE_AUTH_EMULATOR_HOST?.trim()
   if (import.meta.env.DEV && authEmulator && !authEmulatorConnected) {
@@ -68,6 +90,17 @@ export function getFirebaseServices(): FirebaseServices {
     firestoreEmulatorConnected = true
   }
 
-  services = { auth, firestore }
+  const functionsEmulator = import.meta.env.VITE_FIREBASE_FUNCTIONS_EMULATOR_HOST?.trim()
+  if (import.meta.env.DEV && functionsEmulator && !functionsEmulatorConnected) {
+    const [host, portText] = functionsEmulator.split(':')
+    const port = Number(portText)
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('VITE_FIREBASE_FUNCTIONS_EMULATOR_HOST must use host:port format.')
+    }
+    connectFunctionsEmulator(functions, host, port)
+    functionsEmulatorConnected = true
+  }
+
+  services = { auth, firestore, functions }
   return services
 }

@@ -17,8 +17,20 @@ import {
   type MembershipRecord,
 } from './authorization.js'
 import { isAdminRole, type AdminPermission, type AdminRole } from './types.js'
-
-const WORKSPACE_ID = 'nexora_main'
+import {
+  sanitizeAttendance,
+  sanitizeEmployee,
+  sanitizeFieldWork,
+  sanitizeLeave,
+  sanitizeLeaveBalance,
+  WORKSPACE_ID,
+  type EmployeeContext,
+  type SanitizedAttendanceRecord,
+  type SanitizedEmployee,
+  type SanitizedFieldWorkRecord,
+  type SanitizedLeaveBalance,
+  type SanitizedLeaveRequest,
+} from './sanitizers.js'
 const SUPPORTED_ATTENDANCE_STATUSES = new Set(['Present', 'Late', 'Half-Day', 'Absent'])
 const LEAVE_BALANCE_FIELDS: Record<string, { total: string; used: string }> = {
   sick: { total: 'sickTotal', used: 'sickUsed' },
@@ -283,7 +295,7 @@ export async function listEmployeeDirectory(
   actorUid: string | undefined,
   value: unknown,
 ): Promise<{
-  employees: Array<Record<string, string | boolean>>
+  employees: SanitizedEmployee[]
   nextPageToken: string | null
 }> {
   const input = normalizeEmployeeDirectoryInput(value)
@@ -296,7 +308,8 @@ export async function listEmployeeDirectory(
       'employees.read',
       ['super_admin', 'hr_admin', 'department_manager'],
     )
-    if (actor.role === 'department_manager') {
+    const isManager = actor.role === 'department_manager'
+    if (isManager) {
       if (!input.departmentId || !hasDepartmentScope(actor, input.departmentId)) {
         fail('permission-denied', 'Department scope does not permit this directory request')
       }
@@ -312,46 +325,47 @@ export async function listEmployeeDirectory(
       }
     }
 
-    let query = db.collection('users')
-      .where('workspaceId', '==', WORKSPACE_ID)
-      .where('role', '==', 'employee')
-    if (input.departmentId) query = query.where('departmentId', '==', input.departmentId)
-    query = query.orderBy(FieldPath.documentId())
-      .limit(pageSize + 1)
+    let query = db.collection('users').where('role', '==', 'employee')
+    if (input.departmentId) {
+      query = query
+        .where('workspaceId', '==', WORKSPACE_ID)
+        .where('departmentId', '==', input.departmentId)
+    }
+    const fetchLimit = input.departmentId ? pageSize + 1 : Math.min(pageSize * 3 + 1, 300)
+    query = query.orderBy(FieldPath.documentId()).limit(fetchLimit)
     if (input.pageToken) query = query.startAfter(input.pageToken)
 
-    const fields = actor.role === 'department_manager'
-      ? ['uid', 'employeeId', 'name', 'departmentId', 'isActive']
-      : ['uid', 'employeeId', 'name', 'email', 'phone', 'departmentId', 'joiningDate', 'isActive']
+    const fields = isManager
+      ? ['uid', 'employeeId', 'name', 'departmentId', 'isActive', 'role', 'workspaceId']
+      : [
+          'uid',
+          'employeeId',
+          'name',
+          'email',
+          'phone',
+          'departmentId',
+          'department',
+          'joiningDate',
+          'isActive',
+          'active',
+          'isFaceRegistered',
+          'faceRegistered',
+          'role',
+          'workspaceId',
+        ]
     const snapshot = await transaction.get(query.select(...fields))
-    const page = snapshot.docs.slice(0, pageSize)
-    const employees = page.flatMap((document) => {
-      const data = document.data()
-      if (
-        data.uid !== document.id
-        || typeof data.employeeId !== 'string'
-        || typeof data.name !== 'string'
-        || typeof data.isActive !== 'boolean'
-      ) return []
-      const entry: Record<string, string | boolean> = {
-        uid: document.id,
-        employeeId: data.employeeId,
-        name: data.name,
-        departmentId: typeof data.departmentId === 'string' ? data.departmentId : '',
-        isActive: data.isActive,
-      }
-      if (actor.role !== 'department_manager') {
-        if (typeof data.email === 'string') entry.email = data.email
-        if (typeof data.phone === 'string') entry.phone = data.phone
-        if (typeof data.joiningDate === 'string') entry.joiningDate = data.joiningDate
-      }
-      return [entry]
+    const valid = snapshot.docs.flatMap((document) => {
+      const sanitized = sanitizeEmployee(document.id, document.data(), {
+        minimal: isManager,
+        includeLegacyMetadata: !isManager,
+      })
+      return sanitized ? [sanitized] : []
     })
+    const employees = valid.slice(0, pageSize)
+    const hasMore = valid.length > pageSize || snapshot.docs.length === fetchLimit
     return {
       employees,
-      nextPageToken: snapshot.docs.length > pageSize
-        ? page[page.length - 1]?.id ?? null
-        : null,
+      nextPageToken: hasMore ? employees[employees.length - 1]?.uid ?? null : null,
     }
   })
 }
@@ -661,8 +675,11 @@ export async function decideLeave(
       fail('failed-precondition', 'Leave must be a pending, workspace-owned request with a valid employee and duration')
     }
     const mayReviewAll = hasPermission(actor.role, 'leaves.review')
-    const mayReviewDepartment = hasPermission(actor.role, 'leaves.review_assigned_department')
-      && hasDepartmentScope(actor, leave.departmentId)
+    const canReviewDepartment = hasPermission(actor.role, 'leaves.review_assigned_department')
+    if (!mayReviewAll && !canReviewDepartment) {
+      fail('permission-denied', 'Role does not permit this operation')
+    }
+    const mayReviewDepartment = canReviewDepartment && hasDepartmentScope(actor, leave.departmentId)
     if (!mayReviewAll && !mayReviewDepartment) {
       fail('permission-denied', 'Role or department scope does not permit this leave decision')
     }
@@ -745,5 +762,556 @@ export async function decideLeave(
       },
       reason: comments,
     })
+  })
+}
+
+const DATE_ONLY_PATTERN = /^\d{4}-\d{2}-\d{2}$/
+
+function optionalDateOnly(value: unknown, name: string): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || !DATE_ONLY_PATTERN.test(value)) {
+    fail('invalid-argument', `${name} must use YYYY-MM-DD`)
+  }
+  const parsed = Date.parse(`${value}T00:00:00Z`)
+  if (Number.isNaN(parsed)) {
+    fail('invalid-argument', `${name} must be a valid calendar date`)
+  }
+  return value
+}
+
+function optionalPageSize(value: unknown, defaultValue = 50): number {
+  if (value === undefined) return defaultValue
+  if (!Number.isSafeInteger(value) || Number(value) < 1 || Number(value) > 100) {
+    fail('invalid-argument', 'pageSize must be an integer from 1 to 100')
+  }
+  return Number(value)
+}
+
+function assertAllowedKeys(input: Record<string, unknown>, allowed: string[]): void {
+  const allowedSet = new Set(allowed)
+  if (Object.keys(input).some((key) => !allowedSet.has(key))) {
+    fail('invalid-argument', 'Request contains unsupported fields')
+  }
+}
+
+async function loadEmployeeContextMap(
+  transaction: Transaction,
+  db: Firestore,
+  uids: Iterable<string>,
+): Promise<Map<string, EmployeeContext>> {
+  const uniqueUids = [...new Set([...uids].filter((uid) => typeof uid === 'string' && uid.length > 0))]
+  const contextMap = new Map<string, EmployeeContext>()
+  for (let offset = 0; offset < uniqueUids.length; offset += 30) {
+    const chunk = uniqueUids.slice(offset, offset + 30)
+    const snapshot = await transaction.get(
+      db.collection('users')
+        .where(FieldPath.documentId(), 'in', chunk)
+        .select('uid', 'employeeId', 'name', 'department', 'departmentId', 'workspaceId'),
+    )
+    for (const docSnapshot of snapshot.docs) {
+      const data = docSnapshot.data()
+      if (data.workspaceId !== undefined && data.workspaceId !== WORKSPACE_ID) continue
+      if (data.uid !== docSnapshot.id) continue
+      contextMap.set(docSnapshot.id, {
+        uid: docSnapshot.id,
+        employeeId: typeof data.employeeId === 'string' ? data.employeeId : '',
+        name: typeof data.name === 'string' ? data.name : '',
+        department: typeof data.department === 'string' ? data.department : '',
+        departmentId: typeof data.departmentId === 'string' ? data.departmentId : '',
+      })
+    }
+  }
+  return contextMap
+}
+
+async function verifyDepartmentScopeForRead(
+  transaction: Transaction,
+  db: Firestore,
+  actor: MembershipRecord,
+  departmentId: string | undefined,
+): Promise<void> {
+  if (actor.role === 'department_manager') {
+    if (!departmentId || !hasDepartmentScope(actor, departmentId)) {
+      fail('permission-denied', 'Department scope does not permit this request')
+    }
+  }
+  if (departmentId) {
+    const department = await transaction.get(db.doc(`departments/${departmentId}`))
+    if (
+      !department.exists
+      || department.get('workspaceId') !== WORKSPACE_ID
+      || department.get('status') !== 'active'
+    ) {
+      fail('failed-precondition', 'The requested department is not active in nexora_main')
+    }
+  }
+}
+
+export interface ListAttendanceInput {
+  startDate?: string
+  endDate?: string
+  status?: string
+  departmentId?: string
+  pageSize?: number
+  pageToken?: string
+}
+
+export async function listAttendanceRecords(
+  db: Firestore,
+  actorUid: string | undefined,
+  value: unknown,
+): Promise<{
+  records: SanitizedAttendanceRecord[]
+  nextPageToken: string | null
+}> {
+  if (!isRecord(value)) fail('invalid-argument', 'Request must be an object')
+  assertAllowedKeys(value, ['startDate', 'endDate', 'status', 'departmentId', 'pageSize', 'pageToken'])
+  const startDate = optionalDateOnly(value.startDate, 'startDate')
+  const endDate = optionalDateOnly(value.endDate, 'endDate')
+  if (startDate && endDate && startDate > endDate) {
+    fail('invalid-argument', 'startDate cannot be after endDate')
+  }
+  const statusFilter = value.status !== undefined
+    ? requiredString(value.status, 'status')
+    : undefined
+  if (statusFilter && !['Present', 'Late', 'Half-day', 'Half-Day', 'Absent'].includes(statusFilter)) {
+    fail('invalid-argument', 'status is unsupported')
+  }
+  const departmentId = value.departmentId !== undefined
+    ? requiredDocumentId(value.departmentId, 'departmentId')
+    : undefined
+  const pageSize = optionalPageSize(value.pageSize, 50)
+  const pageToken = value.pageToken !== undefined
+    ? requiredDocumentId(value.pageToken, 'pageToken')
+    : undefined
+
+  return db.runTransaction(async (transaction) => {
+    const actor = await authorize(
+      transaction,
+      db,
+      actorUid,
+      'attendance.read',
+      ['super_admin', 'hr_admin', 'attendance_admin', 'department_manager'],
+    )
+    await verifyDepartmentScopeForRead(transaction, db, actor, departmentId)
+
+    let query: FirebaseFirestore.Query = db.collection('attendance')
+    if (departmentId) {
+      query = query
+        .where('workspaceId', '==', WORKSPACE_ID)
+        .where('departmentId', '==', departmentId)
+        .orderBy(FieldPath.documentId())
+    } else {
+      if (startDate) query = query.where('date', '>=', startDate)
+      if (endDate) query = query.where('date', '<=', endDate)
+      query = query.orderBy('date', 'desc')
+    }
+    if (pageToken) {
+      const cursor = await transaction.get(db.doc(`attendance/${pageToken}`))
+      if (cursor.exists) query = query.startAfter(cursor)
+    }
+
+    const fetchLimit = Math.min(pageSize * 3 + 1, 300)
+    const snapshot = await transaction.get(query.limit(fetchLimit))
+    const contextMap = await loadEmployeeContextMap(
+      transaction,
+      db,
+      snapshot.docs.map((document) => document.get('uid')).filter((id): id is string => typeof id === 'string'),
+    )
+    const normalizedFilter = statusFilter === 'Half-Day' ? 'Half-day' : statusFilter
+    const valid = snapshot.docs.flatMap((document) => {
+      const data = document.data()
+      const uid = typeof data.uid === 'string' ? data.uid : ''
+      const sanitized = sanitizeAttendance(document.id, data, contextMap.get(uid))
+      if (!sanitized) return []
+      if (departmentId && sanitized.date && startDate && sanitized.date < startDate) return []
+      if (departmentId && sanitized.date && endDate && sanitized.date > endDate) return []
+      if (normalizedFilter && sanitized.status !== normalizedFilter) return []
+      return [sanitized]
+    })
+    const records = valid.slice(0, pageSize)
+    const hasMore = valid.length > pageSize || snapshot.docs.length === fetchLimit
+    return {
+      records,
+      nextPageToken: hasMore ? records[records.length - 1]?.attendanceId ?? null : null,
+    }
+  })
+}
+
+export async function listLeaveRequests(
+  db: Firestore,
+  actorUid: string | undefined,
+  value: unknown,
+): Promise<{
+  leaves: SanitizedLeaveRequest[]
+  nextPageToken: string | null
+}> {
+  if (!isRecord(value)) fail('invalid-argument', 'Request must be an object')
+  assertAllowedKeys(value, ['status', 'startDate', 'endDate', 'departmentId', 'pageSize', 'pageToken'])
+  const statusFilter = value.status !== undefined
+    ? requiredString(value.status, 'status')
+    : undefined
+  if (statusFilter && !['Pending', 'Approved', 'Rejected', 'Cancelled'].includes(statusFilter)) {
+    fail('invalid-argument', 'status is unsupported')
+  }
+  const startDate = optionalDateOnly(value.startDate, 'startDate')
+  const endDate = optionalDateOnly(value.endDate, 'endDate')
+  if (startDate && endDate && startDate > endDate) {
+    fail('invalid-argument', 'startDate cannot be after endDate')
+  }
+  const departmentId = value.departmentId !== undefined
+    ? requiredDocumentId(value.departmentId, 'departmentId')
+    : undefined
+  const pageSize = optionalPageSize(value.pageSize, 50)
+  const pageToken = value.pageToken !== undefined
+    ? requiredDocumentId(value.pageToken, 'pageToken')
+    : undefined
+
+  return db.runTransaction(async (transaction) => {
+    const actor = await authorize(
+      transaction,
+      db,
+      actorUid,
+      'leaves.read',
+      ['super_admin', 'hr_admin', 'department_manager'],
+    )
+    await verifyDepartmentScopeForRead(transaction, db, actor, departmentId)
+
+    let query: FirebaseFirestore.Query = db.collection('leaves')
+    if (departmentId) {
+      query = query
+        .where('workspaceId', '==', WORKSPACE_ID)
+        .where('departmentId', '==', departmentId)
+        .orderBy(FieldPath.documentId())
+    } else {
+      query = query.orderBy('appliedTimestamp', 'desc')
+    }
+    if (pageToken) {
+      const cursor = await transaction.get(db.doc(`leaves/${pageToken}`))
+      if (cursor.exists) query = query.startAfter(cursor)
+    }
+
+    const fetchLimit = Math.min(pageSize * 3 + 1, 300)
+    const snapshot = await transaction.get(query.limit(fetchLimit))
+    const contextMap = await loadEmployeeContextMap(
+      transaction,
+      db,
+      snapshot.docs.map((document) => document.get('uid')).filter((id): id is string => typeof id === 'string'),
+    )
+    const valid = snapshot.docs.flatMap((document) => {
+      const data = document.data()
+      const uid = typeof data.uid === 'string' ? data.uid : ''
+      const sanitized = sanitizeLeave(document.id, data, contextMap.get(uid))
+      if (!sanitized) return []
+      if (statusFilter && sanitized.status !== statusFilter) return []
+      if (startDate && sanitized.endDate && sanitized.endDate < startDate) return []
+      if (endDate && sanitized.startDate && sanitized.startDate > endDate) return []
+      return [sanitized]
+    })
+    const leaves = valid.slice(0, pageSize)
+    const hasMore = valid.length > pageSize || snapshot.docs.length === fetchLimit
+    return {
+      leaves,
+      nextPageToken: hasMore ? leaves[leaves.length - 1]?.leaveId ?? null : null,
+    }
+  })
+}
+
+export async function listEmployeeLeaveBalances(
+  db: Firestore,
+  actorUid: string | undefined,
+  value: unknown,
+): Promise<{
+  balances: SanitizedLeaveBalance[]
+  nextPageToken: string | null
+}> {
+  if (!isRecord(value)) fail('invalid-argument', 'Request must be an object')
+  assertAllowedKeys(value, ['pageSize', 'pageToken'])
+  const pageSize = optionalPageSize(value.pageSize, 50)
+  const pageToken = value.pageToken !== undefined
+    ? requiredDocumentId(value.pageToken, 'pageToken')
+    : undefined
+
+  return db.runTransaction(async (transaction) => {
+    await authorize(
+      transaction,
+      db,
+      actorUid,
+      'leave_balances.read',
+      ['super_admin', 'hr_admin'],
+    )
+    const fetchLimit = Math.min(pageSize * 2 + 1, 200)
+    let query: FirebaseFirestore.Query = db.collection('leave_balances')
+      .orderBy(FieldPath.documentId())
+      .limit(fetchLimit)
+    if (pageToken) query = query.startAfter(pageToken)
+
+    const snapshot = await transaction.get(query)
+    const contextMap = await loadEmployeeContextMap(
+      transaction,
+      db,
+      snapshot.docs.map((document) => document.id),
+    )
+    const valid = snapshot.docs.flatMap((document) => {
+      const sanitized = sanitizeLeaveBalance(document.id, document.data(), contextMap.get(document.id))
+      return sanitized ? [sanitized] : []
+    })
+    const balances = valid.slice(0, pageSize)
+    const hasMore = valid.length > pageSize || snapshot.docs.length === fetchLimit
+    return {
+      balances,
+      nextPageToken: hasMore ? balances[balances.length - 1]?.uid ?? null : null,
+    }
+  })
+}
+
+export async function listFieldWorkRecords(
+  db: Firestore,
+  actorUid: string | undefined,
+  value: unknown,
+): Promise<{
+  fieldWork: SanitizedFieldWorkRecord[]
+  nextPageToken: string | null
+}> {
+  if (!isRecord(value)) fail('invalid-argument', 'Request must be an object')
+  assertAllowedKeys(value, ['status', 'startDate', 'endDate', 'pageSize', 'pageToken'])
+  const statusFilter = value.status !== undefined
+    ? requiredString(value.status, 'status')
+    : undefined
+  if (statusFilter && !['Active', 'Completed', 'Scheduled'].includes(statusFilter)) {
+    fail('invalid-argument', 'status is unsupported')
+  }
+  const startDate = optionalDateOnly(value.startDate, 'startDate')
+  const endDate = optionalDateOnly(value.endDate, 'endDate')
+  if (startDate && endDate && startDate > endDate) {
+    fail('invalid-argument', 'startDate cannot be after endDate')
+  }
+  const pageSize = optionalPageSize(value.pageSize, 50)
+  const pageToken = value.pageToken !== undefined
+    ? requiredDocumentId(value.pageToken, 'pageToken')
+    : undefined
+
+  return db.runTransaction(async (transaction) => {
+    await authorize(
+      transaction,
+      db,
+      actorUid,
+      'field_work.read',
+      ['super_admin', 'attendance_admin'],
+    )
+    const fetchLimit = Math.min(pageSize * 3 + 1, 300)
+    let query: FirebaseFirestore.Query = db.collection('field_work').orderBy('startTime', 'desc')
+    if (pageToken) {
+      const cursor = await transaction.get(db.doc(`field_work/${pageToken}`))
+      if (cursor.exists) query = query.startAfter(cursor)
+    }
+    const snapshot = await transaction.get(query.limit(fetchLimit))
+    const contextMap = await loadEmployeeContextMap(
+      transaction,
+      db,
+      snapshot.docs.map((document) => document.get('uid')).filter((id): id is string => typeof id === 'string'),
+    )
+    const valid = snapshot.docs.flatMap((document) => {
+      const data = document.data()
+      const uid = typeof data.uid === 'string' ? data.uid : ''
+      const sanitized = sanitizeFieldWork(document.id, data, contextMap.get(uid))
+      if (!sanitized) return []
+      if (statusFilter && sanitized.status !== statusFilter) return []
+      const recordDate = sanitized.startTime.slice(0, 10)
+      if (startDate && recordDate && recordDate < startDate) return []
+      if (endDate && recordDate && recordDate > endDate) return []
+      return [sanitized]
+    })
+    const fieldWork = valid.slice(0, pageSize)
+    const hasMore = valid.length > pageSize || snapshot.docs.length === fetchLimit
+    return {
+      fieldWork,
+      nextPageToken: hasMore ? fieldWork[fieldWork.length - 1]?.fieldWorkId ?? null : null,
+    }
+  })
+}
+
+export interface DashboardSummaryResult {
+  date: string
+  totalEmployees: number
+  activeEmployees: number
+  presentToday: number
+  lateToday: number
+  halfDayToday: number
+  absentToday: number
+  pendingLeavesCount: number | null
+  activeFieldWorkCount: number | null
+  totalFieldWorkCount: number | null
+  hasLegacyUnscopedRecords: boolean
+  departmentBreakdown: Array<{ name: string; value: number }>
+  recentAttendance: SanitizedAttendanceRecord[]
+  pendingLeaves: SanitizedLeaveRequest[]
+}
+
+export async function getDashboardSummary(
+  db: Firestore,
+  actorUid: string | undefined,
+  value: unknown,
+): Promise<DashboardSummaryResult> {
+  if (!isRecord(value)) fail('invalid-argument', 'Request must be an object')
+  assertAllowedKeys(value, ['date'])
+  const date = optionalDateOnly(value.date, 'date') ?? new Date().toISOString().slice(0, 10)
+
+  return db.runTransaction(async (transaction) => {
+    const actor = await authorize(
+      transaction,
+      db,
+      actorUid,
+      'dashboard.read',
+      ['super_admin', 'hr_admin', 'attendance_admin', 'department_manager'],
+    )
+    const isManager = actor.role === 'department_manager'
+    const allowedDepartments = new Set<string>()
+    if (isManager && actor.departmentIds) {
+      const departmentSnapshots = await Promise.all(
+        actor.departmentIds.map((id) => transaction.get(db.doc(`departments/${id}`))),
+      )
+      for (const departmentSnapshot of departmentSnapshots) {
+        if (
+          departmentSnapshot.exists
+          && departmentSnapshot.get('workspaceId') === WORKSPACE_ID
+          && departmentSnapshot.get('status') === 'active'
+        ) {
+          allowedDepartments.add(departmentSnapshot.id)
+        }
+      }
+    }
+
+    const canReadLeaves = hasPermission(actor.role, 'leaves.read')
+    const canReadFieldWork = hasPermission(actor.role, 'field_work.read')
+
+    let usersQuery: FirebaseFirestore.Query = db.collection('users')
+      .where('role', '==', 'employee')
+      .select('uid', 'employeeId', 'name', 'department', 'departmentId', 'isActive', 'active', 'role', 'workspaceId')
+    let attendanceQuery: FirebaseFirestore.Query = db.collection('attendance')
+      .where('date', '==', date)
+      .orderBy(FieldPath.documentId())
+    if (isManager) {
+      usersQuery = db.collection('users')
+        .where('workspaceId', '==', WORKSPACE_ID)
+        .where('role', '==', 'employee')
+        .select('uid', 'employeeId', 'name', 'departmentId', 'isActive', 'role', 'workspaceId')
+      attendanceQuery = db.collection('attendance')
+        .where('workspaceId', '==', WORKSPACE_ID)
+        .where('date', '==', date)
+    }
+
+    const [usersSnapshot, attendanceSnapshot, leavesSnapshot, fieldWorkSnapshot] = await Promise.all([
+      transaction.get(usersQuery.limit(500)),
+      transaction.get(attendanceQuery.limit(500)),
+      canReadLeaves
+        ? transaction.get(
+          (isManager
+            ? db.collection('leaves').where('workspaceId', '==', WORKSPACE_ID).where('status', '==', 'Pending')
+            : db.collection('leaves').where('status', '==', 'Pending')
+          ).limit(200),
+        )
+        : Promise.resolve(null),
+      canReadFieldWork
+        ? transaction.get(db.collection('field_work').limit(500))
+        : Promise.resolve(null),
+    ])
+
+    let hasLegacyUnscopedRecords = false
+    const contextMap = new Map<string, EmployeeContext>()
+    const departmentCounts = new Map<string, number>()
+    let totalEmployees = 0
+    let activeEmployees = 0
+
+    for (const document of usersSnapshot.docs) {
+      const raw = document.data()
+      const employee = sanitizeEmployee(document.id, raw, {
+        minimal: false,
+        includeLegacyMetadata: true,
+      })
+      if (!employee) continue
+      if (isManager && !allowedDepartments.has(employee.departmentId)) continue
+      if (employee.ownershipScope === 'legacy_unscoped') hasLegacyUnscopedRecords = true
+      totalEmployees += 1
+      if (employee.isActive) {
+        activeEmployees += 1
+        const deptLabel = employee.department || employee.departmentId || 'Unassigned'
+        departmentCounts.set(deptLabel, (departmentCounts.get(deptLabel) ?? 0) + 1)
+      }
+      contextMap.set(employee.uid, {
+        uid: employee.uid,
+        employeeId: employee.employeeId,
+        name: employee.name,
+        department: employee.department ?? '',
+        departmentId: employee.departmentId,
+      })
+    }
+
+    const todayAttendance: SanitizedAttendanceRecord[] = []
+    for (const document of attendanceSnapshot.docs) {
+      const raw = document.data()
+      const uid = typeof raw.uid === 'string' ? raw.uid : ''
+      const sanitized = sanitizeAttendance(document.id, raw, contextMap.get(uid))
+      if (!sanitized) continue
+      if (isManager && !allowedDepartments.has(sanitized.departmentId)) continue
+      if (sanitized.ownershipScope === 'legacy_unscoped') hasLegacyUnscopedRecords = true
+      todayAttendance.push(sanitized)
+    }
+
+    const presentToday = todayAttendance.filter((r) => r.status === 'Present' || r.status === 'Late' || r.status === 'Half-day').length
+    const lateToday = todayAttendance.filter((r) => r.status === 'Late' || r.late).length
+    const halfDayToday = todayAttendance.filter((r) => r.status === 'Half-day').length
+    const absentToday = todayAttendance.filter((r) => r.status === 'Absent').length
+
+    const pendingLeaves: SanitizedLeaveRequest[] = []
+    if (leavesSnapshot) {
+      for (const document of leavesSnapshot.docs) {
+        const raw = document.data()
+        const uid = typeof raw.uid === 'string' ? raw.uid : ''
+        const sanitized = sanitizeLeave(document.id, raw, contextMap.get(uid))
+        if (!sanitized || sanitized.status !== 'Pending') continue
+        if (isManager && !allowedDepartments.has(sanitized.departmentId)) continue
+        if (sanitized.ownershipScope === 'legacy_unscoped') hasLegacyUnscopedRecords = true
+        pendingLeaves.push(sanitized)
+      }
+      pendingLeaves.sort((a, b) => b.appliedTimestamp - a.appliedTimestamp)
+    }
+
+    let activeFieldWorkCount: number | null = null
+    let totalFieldWorkCount: number | null = null
+    if (fieldWorkSnapshot) {
+      let activeCount = 0
+      let totalCount = 0
+      for (const document of fieldWorkSnapshot.docs) {
+        const raw = document.data()
+        const uid = typeof raw.uid === 'string' ? raw.uid : ''
+        const sanitized = sanitizeFieldWork(document.id, raw, contextMap.get(uid))
+        if (!sanitized) continue
+        if (sanitized.ownershipScope === 'legacy_unscoped') hasLegacyUnscopedRecords = true
+        totalCount += 1
+        if (sanitized.status === 'Active') activeCount += 1
+      }
+      activeFieldWorkCount = activeCount
+      totalFieldWorkCount = totalCount
+    }
+
+    return {
+      date,
+      totalEmployees,
+      activeEmployees,
+      presentToday,
+      lateToday,
+      halfDayToday,
+      absentToday,
+      pendingLeavesCount: canReadLeaves ? pendingLeaves.length : null,
+      activeFieldWorkCount,
+      totalFieldWorkCount,
+      hasLegacyUnscopedRecords,
+      departmentBreakdown: [...departmentCounts.entries()]
+        .map(([name, count]) => ({ name, value: count }))
+        .sort((a, b) => b.value - a.value),
+      recentAttendance: todayAttendance.slice(0, 6),
+      pendingLeaves: pendingLeaves.slice(0, 5),
+    }
   })
 }

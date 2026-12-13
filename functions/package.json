@@ -8,8 +8,9 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test:unit": "npm run build && node --test test/authorization.test.mjs",
-    "test:emulator": "npm run build && node --test test/operations.emulator.test.mjs test/directory.emulator.test.mjs test/callables.emulator.test.mjs"
+    "test:unit": "npm run build && node --test test/authorization.test.mjs test/sanitizers-and-reads.test.mjs test/migration-dry-run.test.mjs",
+    "test:emulator": "npm run build && node --test test/operations.emulator.test.mjs test/directory.emulator.test.mjs test/callables.emulator.test.mjs",
+    "dry-run:migration": "npm run build && node lib/run-migration-dry-run.js --dry-run"
   },
   "dependencies": {
     "firebase-admin": "^14.6.0",

@@ -5,8 +5,13 @@ import { HttpsError, onCall } from 'firebase-functions/v2/https'
 import {
   correctAttendance,
   decideLeave,
+  getDashboardSummary,
+  listAttendanceRecords,
   listEmployeeDirectory,
+  listEmployeeLeaveBalances,
   listAdminMemberships,
+  listFieldWorkRecords,
+  listLeaveRequests,
   provisionAdminMembership,
   updateAdminMembership,
 } from './operations.js'
@@ -60,6 +65,11 @@ function callable<T>(operation: (uid: string | undefined, data: unknown) => Prom
 
 export const listAdmins = callable((uid) => listAdminMemberships(db, uid))
 export const listEmployees = callable((uid, data) => listEmployeeDirectory(db, uid, data))
+export const listAttendance = callable((uid, data) => listAttendanceRecords(db, uid, data))
+export const listLeaves = callable((uid, data) => listLeaveRequests(db, uid, data))
+export const listLeaveBalances = callable((uid, data) => listEmployeeLeaveBalances(db, uid, data))
+export const listFieldWork = callable((uid, data) => listFieldWorkRecords(db, uid, data))
+export const getDashboardStats = callable((uid, data) => getDashboardSummary(db, uid, data))
 export const provisionAdmin = callable((uid, data) => provisionAdminMembership(db, auth, uid, data))
 export const updateAdmin = callable((uid, data) => updateAdminMembership(db, uid, data))
 export const correctAttendanceRecord = callable((uid, data) => correctAttendance(db, uid, data))
